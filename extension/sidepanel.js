@@ -5,7 +5,30 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = chrome.runtime.getURL(
 );
 
 const STORAGE_KEY = "clientFolder";
+const HANDLE_KEY = "dirHandle";
 const SUPPORTED_EXT = new Set(["pdf", "docx", "txt", "md", "rtf"]);
+const SKIP_DIRS = new Set([
+  ".git",
+  ".svn",
+  ".hg",
+  ".cache",
+  ".idea",
+  ".vscode",
+  ".next",
+  ".nuxt",
+  "node_modules",
+  "venv",
+  ".venv",
+  "__pycache__",
+  "target",
+  "dist",
+  "build",
+  "Library",
+  "$RECYCLE.BIN",
+  "System Volume Information",
+]);
+const MAX_FILES = 500;
+const MAX_DEPTH = 8;
 const MAX_SNIPPETS_PER_FILE = 3;
 const SNIPPET_BEFORE = 40;
 const SNIPPET_AFTER = 60;
@@ -14,8 +37,9 @@ const els = {
   folderName: document.getElementById("folder-name"),
   fileCount: document.getElementById("file-count"),
   loadBtn: document.getElementById("load-folder"),
+  refreshBtn: document.getElementById("refresh-folder"),
+  reconnectBtn: document.getElementById("reconnect-folder"),
   clearBtn: document.getElementById("clear-folder"),
-  folderInput: document.getElementById("folder-input"),
   search: document.getElementById("search"),
   status: document.getElementById("status"),
   fileList: document.getElementById("file-list"),
@@ -28,10 +52,13 @@ const els = {
 };
 
 let state = { folderName: null, files: [] };
+let dirHandle = null;
+let needsReconnect = false;
 
 init();
 
 async function init() {
+  wireEvents();
   const stored = await chrome.storage.local.get(STORAGE_KEY);
   if (stored[STORAGE_KEY]) {
     state = stored[STORAGE_KEY];
@@ -39,12 +66,26 @@ async function init() {
   } else {
     renderEmpty();
   }
-  wireEvents();
+  try {
+    dirHandle = await idbGet(HANDLE_KEY);
+    if (dirHandle) {
+      const perm = await dirHandle.queryPermission({ mode: "read" });
+      if (perm === "granted") {
+        showRefresh();
+      } else {
+        needsReconnect = true;
+        showReconnect();
+      }
+    }
+  } catch (err) {
+    console.warn("Could not restore directory handle", err);
+  }
 }
 
 function wireEvents() {
-  els.loadBtn.addEventListener("click", () => els.folderInput.click());
-  els.folderInput.addEventListener("change", handleFolderPicked);
+  els.loadBtn.addEventListener("click", pickFolder);
+  els.refreshBtn.addEventListener("click", refreshFolder);
+  els.reconnectBtn.addEventListener("click", reconnectFolder);
   els.clearBtn.addEventListener("click", clearFolder);
   els.backBtn.addEventListener("click", () => {
     els.search.value = "";
@@ -56,65 +97,144 @@ function wireEvents() {
   els.searchResults.addEventListener("click", handleResultClick);
 }
 
-async function handleFolderPicked(ev) {
-  const fileList = Array.from(ev.target.files);
-  els.folderInput.value = "";
-  if (!fileList.length) return;
-
-  const folderName =
-    (fileList[0].webkitRelativePath || fileList[0].name).split("/")[0] ||
-    "Client folder";
-
-  const supported = fileList.filter((f) => {
-    if (f.name.startsWith(".")) return false;
-    const ext = extOf(f.name);
-    return SUPPORTED_EXT.has(ext);
-  });
-
-  if (!supported.length) {
+async function pickFolder() {
+  if (!window.showDirectoryPicker) {
     setStatus(
-      `No supported files in "${folderName}". Supported: ${[...SUPPORTED_EXT].join(", ")}.`,
+      "This browser doesn't support the directory picker. Use Chrome 86+.",
     );
     return;
   }
+  let handle;
+  try {
+    handle = await window.showDirectoryPicker({ mode: "read" });
+  } catch (err) {
+    if (err.name === "AbortError") return;
+    setStatus(`Could not open folder: ${err.message}`);
+    return;
+  }
+  dirHandle = handle;
+  needsReconnect = false;
+  try {
+    await idbSet(HANDLE_KEY, handle);
+  } catch (err) {
+    console.warn("Could not persist directory handle", err);
+  }
+  await loadFromHandle();
+}
 
+async function refreshFolder() {
+  if (!dirHandle) return;
+  const perm = await dirHandle.queryPermission({ mode: "read" });
+  if (perm !== "granted") {
+    const req = await dirHandle.requestPermission({ mode: "read" });
+    if (req !== "granted") {
+      setStatus("Permission denied. Pick the folder again.");
+      return;
+    }
+  }
+  await loadFromHandle();
+}
+
+async function reconnectFolder() {
+  if (!dirHandle) return;
+  const req = await dirHandle.requestPermission({ mode: "read" });
+  if (req !== "granted") {
+    setStatus("Permission not granted. Pick the folder again.");
+    return;
+  }
+  needsReconnect = false;
+  els.reconnectBtn.hidden = true;
+  showRefresh();
+  await loadFromHandle();
+}
+
+async function loadFromHandle() {
+  setStatus("Scanning folder…");
+  const collected = [];
+  try {
+    await walk(dirHandle, "", 0, collected);
+  } catch (err) {
+    setStatus(`Error scanning folder: ${err.message}`);
+    return;
+  }
+
+  if (collected.length === 0) {
+    state = { folderName: dirHandle.name, files: [], loadedAt: Date.now() };
+    await chrome.storage.local.set({ [STORAGE_KEY]: state });
+    setStatus(
+      `No supported files in "${dirHandle.name}". Supported: ${[...SUPPORTED_EXT].join(", ")}.`,
+    );
+    render();
+    return;
+  }
+
+  collected.sort((a, b) => a.path.localeCompare(b.path));
   const parsed = [];
-  for (let i = 0; i < supported.length; i++) {
-    const file = supported[i];
-    setStatus(`Parsing ${i + 1} / ${supported.length}: ${file.name}`);
-    const ext = extOf(file.name);
+  for (let i = 0; i < collected.length; i++) {
+    const entry = collected[i];
+    setStatus(`Parsing ${i + 1} / ${collected.length}: ${entry.name}`);
     try {
-      const text = await parseFile(file, ext);
+      const file = await entry.handle.getFile();
+      const text = await parseFile(file, entry.ext);
       parsed.push({
-        name: file.name,
-        path: file.webkitRelativePath || file.name,
-        ext,
+        name: entry.name,
+        path: entry.path,
+        ext: entry.ext,
         size: file.size,
         text: text || "",
       });
     } catch (err) {
       parsed.push({
-        name: file.name,
-        path: file.webkitRelativePath || file.name,
-        ext,
-        size: file.size,
+        name: entry.name,
+        path: entry.path,
+        ext: entry.ext,
+        size: 0,
         text: "",
         error: err && err.message ? err.message : String(err),
       });
     }
   }
 
-  parsed.sort((a, b) => a.path.localeCompare(b.path));
-  state = { folderName, files: parsed, loadedAt: Date.now() };
-
+  state = {
+    folderName: dirHandle.name,
+    files: parsed,
+    loadedAt: Date.now(),
+  };
   try {
     await chrome.storage.local.set({ [STORAGE_KEY]: state });
   } catch (err) {
-    setStatus(`Could not save: ${err.message}. Folder loaded for this session only.`);
+    setStatus(
+      `Could not save: ${err.message}. Folder loaded for this session only.`,
+    );
   }
-
   setStatus("");
   render();
+  showRefresh();
+}
+
+async function walk(handle, path, depth, out) {
+  if (depth > MAX_DEPTH) return;
+  if (out.length >= MAX_FILES) return;
+  for await (const [name, child] of handle.entries()) {
+    if (out.length >= MAX_FILES) {
+      setStatus(`Hit ${MAX_FILES} file cap; stopping scan.`);
+      return;
+    }
+    if (name.startsWith(".")) continue;
+    if (child.kind === "directory") {
+      if (SKIP_DIRS.has(name)) continue;
+      await walk(child, path ? `${path}/${name}` : name, depth + 1, out);
+      continue;
+    }
+    const ext = extOf(name);
+    if (!SUPPORTED_EXT.has(ext)) continue;
+    out.push({
+      handle: child,
+      name,
+      path: path ? `${path}/${name}` : name,
+      ext,
+    });
+  }
 }
 
 function extOf(name) {
@@ -147,11 +267,21 @@ async function parseDocx(file) {
 }
 
 async function clearFolder() {
-  const ok = confirm(`Clear loaded folder "${state.folderName}"?`);
+  const label = state.folderName || "this folder";
+  const ok = confirm(`Clear loaded folder "${label}"?`);
   if (!ok) return;
   await chrome.storage.local.remove(STORAGE_KEY);
+  try {
+    await idbDel(HANDLE_KEY);
+  } catch (err) {
+    console.warn("Could not delete stored handle", err);
+  }
+  dirHandle = null;
+  needsReconnect = false;
   state = { folderName: null, files: [] };
   els.search.value = "";
+  els.refreshBtn.hidden = true;
+  els.reconnectBtn.hidden = true;
   setStatus("");
   renderEmpty();
 }
@@ -160,18 +290,31 @@ function setStatus(msg) {
   els.status.textContent = msg || "";
 }
 
+function showRefresh() {
+  els.refreshBtn.hidden = false;
+  els.reconnectBtn.hidden = true;
+}
+
+function showReconnect() {
+  els.reconnectBtn.hidden = false;
+  els.refreshBtn.hidden = true;
+  setStatus(`"${state.folderName}" needs to be reconnected.`);
+}
+
 function renderEmpty() {
   els.folderName.textContent = "No folder loaded";
   els.fileCount.textContent = "";
   els.clearBtn.hidden = true;
-  els.fileList.innerHTML = `<p class="hint">Click <strong>Load folder</strong> to pick a client's folder. Files (PDF, DOCX, TXT, MD, RTF) are parsed locally and stored only in this Chrome profile.</p>`;
+  els.refreshBtn.hidden = true;
+  els.reconnectBtn.hidden = true;
+  els.fileList.innerHTML = `<p class="hint">Click <strong>Load folder</strong> to pick a client's folder. Files (PDF, DOCX, TXT, MD, RTF) are parsed locally and stored only in this Chrome profile. Hidden folders, <code>node_modules</code>, <code>.git</code>, etc. are skipped.</p>`;
   els.fileView.hidden = true;
   els.searchResults.hidden = true;
   els.fileList.hidden = false;
 }
 
 function render() {
-  els.folderName.textContent = state.folderName;
+  els.folderName.textContent = state.folderName || "Folder";
   const n = state.files.length;
   els.fileCount.textContent = `${n} file${n === 1 ? "" : "s"}`;
   els.clearBtn.hidden = false;
@@ -331,4 +474,46 @@ function escapeAttr(s) {
 
 function escapeRegex(s) {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+const DB_NAME = "client-folder-db";
+const DB_STORE = "handles";
+
+function openDb() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(DB_NAME, 1);
+    req.onupgradeneeded = () => req.result.createObjectStore(DB_STORE);
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function idbGet(key) {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(DB_STORE, "readonly");
+    const req = tx.objectStore(DB_STORE).get(key);
+    req.onsuccess = () => resolve(req.result || null);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function idbSet(key, value) {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(DB_STORE, "readwrite");
+    tx.objectStore(DB_STORE).put(value, key);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+async function idbDel(key) {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(DB_STORE, "readwrite");
+    tx.objectStore(DB_STORE).delete(key);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
 }

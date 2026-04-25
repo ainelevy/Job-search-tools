@@ -14,6 +14,8 @@
       </div>
       <div class="actions">
         <button id="load-folder" class="primary">Load folder</button>
+        <button id="refresh-folder" hidden title="Re-read files from disk">Refresh</button>
+        <button id="reconnect-folder" class="primary" hidden title="Re-grant access to folder">Reconnect</button>
         <button id="clear-folder" hidden>Clear</button>
       </div>
     </header>
@@ -43,14 +45,6 @@
         <div id="file-content" class="file-content"></div>
       </section>
     </main>
-
-    <input
-      type="file"
-      id="folder-input"
-      webkitdirectory
-      multiple
-      hidden
-    />
 
     <script type="module" src="sidepanel.js"></script>
   </body>
