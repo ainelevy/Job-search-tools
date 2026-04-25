@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Client Resume</title>
+    <link rel="stylesheet" href="sidepanel.css" />
+    <script src="lib/mammoth.browser.min.js"></script>
+  </head>
+  <body>
+    <header>
+      <div class="folder-info">
+        <div id="folder-name" class="folder-name">No folder loaded</div>
+        <div id="file-count" class="muted"></div>
+      </div>
+      <div class="actions">
+        <button id="load-folder" class="primary">Load folder</button>
+        <button id="clear-folder" hidden>Clear</button>
+      </div>
+    </header>
+
+    <div class="search-bar">
+      <input
+        type="search"
+        id="search"
+        placeholder="Search across all files…"
+        autocomplete="off"
+      />
+    </div>
+
+    <div id="status" class="status"></div>
+
+    <main>
+      <section id="file-list" class="file-list"></section>
+
+      <section id="search-results" class="search-results" hidden></section>
+
+      <section id="file-view" class="file-view" hidden>
+        <div class="file-view-header">
+          <button id="back" class="link">← Back</button>
+          <span id="current-file-name" class="current-file-name"></span>
+          <button id="copy-all" class="small">Copy all</button>
+        </div>
+        <div id="file-content" class="file-content"></div>
+      </section>
+    </main>
+
+    <input
+      type="file"
+      id="folder-input"
+      webkitdirectory
+      multiple
+      hidden
+    />
+
+    <script type="module" src="sidepanel.js"></script>
+  </body>
+</html>
